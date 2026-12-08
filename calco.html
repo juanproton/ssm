@@ -398,7 +398,7 @@ const SAVE = (() => {
      mostrar/ocultar, bloquear, opacidad, color y pluma.
    • Cada capa puede tener UNA imagen de referencia: cargarla
      (botón o arrastrando el archivo al lienzo), moverla,
-     cambiarle el tamaño (rueda del mouse con Mover, o el
+     cambiarle el tamaño (Alt + pellizco con Mover, o el
      ancho en mm del panel). La imagen NO se exporta: es solo
      referencia. Se exportan los paths de las capas visibles.
    • Herramientas:
@@ -406,7 +406,10 @@ const SAVE = (() => {
                    Shift = ángulos de 45° · clic en el primer punto = cerrar
                    Enter / Esc / clic en el último punto = terminar
                    clic en la punta de un path abierto = continuarlo
-       [V] Mover   arrastrar path o imagen · rueda = escalar imagen
+       [V] Mover   arrastrar path o imagen · Alt + pellizco/rueda = escalar imagen
+     Vista: pellizco del trackpad (o Ctrl/Cmd + rueda) = zoom · dos dedos = desplazar
+            espacio + arrastrar = mano · Cmd/Ctrl + / − / 0 = zoom / ajustar
+            (el zoom de Chrome queda bloqueado sobre el editor)
        [A] Puntos  arrastrar anclas y manijas (Alt = manijas independientes,
                    Alt+arrastrar un ancla = sacarle manijas nuevas)
      Borrar (⌫): último punto mientras dibujás, o lo seleccionado.
@@ -452,6 +455,9 @@ let undoStack = [], redoStack = [];
 let lastWheelUndo = 0;
 let uid = 1;
 let cnv, gui;
+let view = { z: 1, x: 0, y: 0 };   // zoom y desplazamiento de la vista (px)
+let Z = 1;                         // píxeles por mm en pantalla = k · zoom
+let spaceDown = false;
 
 const UI_W = 250;            // ancho del panel derecho (px)
 const TOL = 7;               // tolerancia de clic (px)
@@ -551,9 +557,13 @@ function syncS() {
 //  DIBUJO EN PANTALLA 
 // ==========================================================
 function draw() {
-  background(config.background);
+  background('#d9d9d9');             // fuera del papel (al alejar)
   push();
-  scale(k);
+  translate(view.x, view.y);
+  scale(Z);
+  noStroke(); fill(config.background); rect(0, 0, W, H);   // papel
+  drawingContext.save();
+  drawingContext.beginPath(); drawingContext.rect(0, 0, W, H); drawingContext.clip();
   const ctx = drawingContext;
   for (const L of layers) {
     if (!L.visible) continue;
@@ -561,11 +571,12 @@ function draw() {
     if (L.img) image(L.img, L.ix, L.iy, L.iw, imgH(L));
     noFill();
     stroke(L.color);
-    strokeWeight(Math.max(L.pen, 1 / k));
+    strokeWeight(Math.max(L.pen, 1 / Z));
     strokeCap(ROUND); strokeJoin(ROUND);
     for (const p of L.paths) tracePath(p, P5);
     ctx.globalAlpha = 1;
   }
+  drawingContext.restore();
   pop();
   drawOverlay();
 }
@@ -573,11 +584,12 @@ function draw() {
 function drawOverlay() {
   const L = layers[active];
   push();
+  translate(view.x, view.y);
   // marco de la imagen de la capa activa
   if (L && L.img && L.visible && tool === 'mover') {
     drawingContext.setLineDash([4, 4]);
     rectMode(CORNER); noFill(); stroke(SEL); strokeWeight(1);
-    rect(L.ix * k, L.iy * k, L.iw * k, imgH(L) * k);
+    rect(L.ix * Z, L.iy * Z, L.iw * Z, imgH(L) * Z);
     drawingContext.setLineDash([]);
   }
   // anclas de toda la capa activa con la herramienta puntos
@@ -599,14 +611,14 @@ function drawOverlay() {
     if (hover && !drag) {
       const h = shiftDown ? snap45(last, hover) : hover;
       noFill(); stroke(SEL); strokeWeight(1);
-      bezier(last.x * k, last.y * k, (last.x + last.ox) * k, (last.y + last.oy) * k,
-             h.x * k, h.y * k, h.x * k, h.y * k);
+      bezier(last.x * Z, last.y * Z, (last.x + last.ox) * Z, (last.y + last.oy) * Z,
+             h.x * Z, h.y * Z, h.x * Z, h.y * Z);
     }
     handles(last);
     for (const q of P) anchor(q, q === last);
     if (hover && P.length >= 2 && near(hover, P[0])) {
       noFill(); stroke(SEL); strokeWeight(1.5);
-      circle(P[0].x * k, P[0].y * k, 16);
+      circle(P[0].x * Z, P[0].y * Z, 16);
     }
   }
   pop();
@@ -615,23 +627,23 @@ function drawOverlay() {
 function anchor(q, filled) {
   rectMode(CENTER); stroke(SEL); strokeWeight(1);
   if (filled) fill(SEL); else fill(255);
-  square(q.x * k, q.y * k, 6);
+  square(q.x * Z, q.y * Z, 6);
 }
 
 function handles(q) {
   for (const [hx, hy] of [[q.ix, q.iy], [q.ox, q.oy]]) {
     if (!hx && !hy) continue;
     stroke(SEL); strokeWeight(1);
-    line(q.x * k, q.y * k, (q.x + hx) * k, (q.y + hy) * k);
+    line(q.x * Z, q.y * Z, (q.x + hx) * Z, (q.y + hy) * Z);
     noStroke(); fill(SEL);
-    circle((q.x + hx) * k, (q.y + hy) * k, 6);
+    circle((q.x + hx) * Z, (q.y + hy) * Z, 6);
   }
 }
 
 function outlinePath(p) {
   push();
-  scale(k);
-  noFill(); stroke(SEL); strokeWeight(1 / k);
+  scale(Z);
+  noFill(); stroke(SEL); strokeWeight(1 / Z);
   tracePath(p, P5);
   pop();
 }
@@ -644,6 +656,8 @@ function layout() {
   k = Math.min((windowWidth - GUI_W - UI_W - PAD * 2) / W,
                (windowHeight - PAD * 2) / H);
   resizeCanvas(Math.floor(W * k), Math.floor(H * k));
+  view = { z: 1, x: 0, y: 0 };
+  Z = k;
   updateCounts();
   redraw();
 }
@@ -655,9 +669,9 @@ function layout() {
 // ==========================================================
 function evMM(e) {
   const r = cnv.getBoundingClientRect();
-  return { x: (e.clientX - r.left) / k, y: (e.clientY - r.top) / k };
+  return { x: (e.clientX - r.left - view.x) / Z, y: (e.clientY - r.top - view.y) / Z };
 }
-const near = (m, q, tol = TOL) => Math.hypot(m.x - q.x, m.y - q.y) < tol / k;
+const near = (m, q, tol = TOL) => Math.hypot(m.x - q.x, m.y - q.y) < tol / Z;
 
 function snap45(a, m) {
   const ang = Math.round(Math.atan2(m.y - a.y, m.x - a.x) / (Math.PI / 4)) * (Math.PI / 4);
@@ -678,8 +692,16 @@ function bindEvents() {
   window.addEventListener('mouseup', onUp);
   cnv.addEventListener('mouseleave', () => { hover = null; redraw(); });
   cnv.addEventListener('wheel', onWheel, { passive: false });
+  // pellizco del trackpad (= rueda + ctrl) fuera del lienzo: que Chrome no haga zoom a la página
+  window.addEventListener('wheel', e => { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
+  // Safari: gestos de pellizco propios
+  for (const g of ['gesturestart', 'gesturechange', 'gestureend'])
+    document.addEventListener(g, e => e.preventDefault());
   window.addEventListener('keydown', onKey);
-  window.addEventListener('keyup', e => { shiftDown = e.shiftKey; altDown = e.altKey; });
+  window.addEventListener('keyup', e => {
+    shiftDown = e.shiftKey; altDown = e.altKey;
+    if (e.code === 'Space') { spaceDown = false; if (!drag) toolCursor(); }
+  });
   // arrastrar un archivo de imagen al lienzo
   const stage = document.getElementById('stage');
   stage.addEventListener('dragover', e => e.preventDefault());
@@ -694,6 +716,11 @@ function onDown(e) {
   if (e.button !== 0) return;
   e.preventDefault();
   if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  if (spaceDown) {                         // mano: mover la vista
+    drag = { type: 'pan', sx: e.clientX, sy: e.clientY, vx: view.x, vy: view.y };
+    cnv.style.cursor = 'grabbing';
+    return;
+  }
   const m = evMM(e);
   hover = m; shiftDown = e.shiftKey; altDown = e.altKey;
   const L = layers[active];
@@ -754,7 +781,7 @@ function finishPath() {
 
 // ---------- mover ----------
 function hitPath(m, L) {
-  const tol = TOL / k;
+  const tol = TOL / Z;
   for (const p of [...L.paths].reverse()) {
     const s = samplePath(p);
     for (let i = 0; i < s.length - 1; i++) if (distSeg(m, s[i], s[i + 1]) < tol) return p;
@@ -828,6 +855,12 @@ function pointsDown(m, L) {
 function onMove(e) {
   const overCanvas = e.target === cnv;
   if (!overCanvas && !drag) return;
+  if (drag && drag.type === 'pan') {
+    view.x = drag.vx + e.clientX - drag.sx;
+    view.y = drag.vy + e.clientY - drag.sy;
+    redraw();
+    return;
+  }
   const m = evMM(e);
   hover = m; shiftDown = e.shiftKey; altDown = e.altKey;
   if (drag) dragTo(m);
@@ -839,7 +872,7 @@ function dragTo(m) {
   if (d.type === 'newHandle') {
     const q = d.pt;
     let dx = m.x - q.x, dy = m.y - q.y;
-    if (Math.hypot(dx, dy) < 2 / k) dx = dy = 0;
+    if (Math.hypot(dx, dy) < 2 / Z) dx = dy = 0;
     q.ox = dx; q.oy = dy; q.ix = -dx; q.iy = -dy;
   } else if (d.type === 'handle') {
     const q = d.pt, h = d.h, o = h === 'o' ? 'i' : 'o';
@@ -864,24 +897,61 @@ function onUp() {
   if (!drag) return;
   const t = drag.type;
   drag = null;
+  if (t === 'pan') { if (spaceDown) cnv.style.cursor = 'grab'; else toolCursor(); return; }
   syncS(); saveLocal();
   if (t === 'image') renderProps();
   redraw();
 }
 
+// Trackpad / rueda sobre el lienzo:
+//   pellizco (o Ctrl + rueda)      → zoom de la vista, centrado en el cursor
+//   deslizar con dos dedos         → desplazar la vista
+//   Alt + pellizco / rueda (Mover) → escalar la imagen de la capa activa
 function onWheel(e) {
-  if (tool !== 'mover') return;
+  e.preventDefault();                       // nunca zoom ni scroll de la página
   const L = layers[active];
-  if (!L || !L.img || !editable(L)) return;
-  e.preventDefault();
-  const m = evMM(e);
-  if (performance.now() - lastWheelUndo > 600) pushUndo();
-  lastWheelUndo = performance.now();
-  const f = Math.exp(-e.deltaY * 0.0015);
-  L.ix = m.x - (m.x - L.ix) * f;
-  L.iy = m.y - (m.y - L.iy) * f;
-  L.iw *= f;
-  renderProps(); saveLocal(); redraw();
+  if (e.altKey && tool === 'mover' && L && L.img) {
+    if (!editable(L)) return;
+    const m = evMM(e);
+    if (performance.now() - lastWheelUndo > 600) pushUndo();
+    lastWheelUndo = performance.now();
+    const f = Math.exp(-(e.deltaY || e.deltaX) * (e.ctrlKey ? 0.01 : 0.0015));
+    L.ix = m.x - (m.x - L.ix) * f;
+    L.iy = m.y - (m.y - L.iy) * f;
+    L.iw *= f;
+    renderProps(); saveLocal(); redraw();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey) {
+    // el pellizco llega con deltas chicos; la rueda del mouse con deltas grandes
+    const f = Math.exp(-e.deltaY * (Math.abs(e.deltaY) < 50 ? 0.01 : 0.002));
+    const r = cnv.getBoundingClientRect();
+    zoomAt(view.z * f, e.clientX - r.left, e.clientY - r.top);
+  } else {
+    const dm = e.deltaMode === 1 ? 16 : 1;   // líneas → px
+    view.x -= e.deltaX * dm;
+    view.y -= e.deltaY * dm;
+    redraw();
+  }
+}
+
+// zoom manteniendo fijo el punto (sx, sy) del canvas (px)
+function zoomAt(z, sx = width / 2, sy = height / 2) {
+  z = Math.min(40, Math.max(0.25, z));
+  const mx = (sx - view.x) / Z, my = (sy - view.y) / Z;   // mm bajo el cursor
+  view.z = z;
+  Z = k * z;
+  view.x = sx - mx * Z;
+  view.y = sy - my * Z;
+  updateCounts();
+  redraw();
+}
+
+function resetView() {
+  view = { z: 1, x: 0, y: 0 };
+  Z = k;
+  updateCounts();
+  redraw();
 }
 
 
@@ -904,6 +974,15 @@ function onKey(e) {
     return;
   }
   if (mod && key === 's') { e.preventDefault(); exportSVG(); return; }
+  // zoom de la vista (en lugar del zoom de Chrome)
+  if (mod && (key === '=' || key === '+')) { e.preventDefault(); zoomAt(view.z * 1.25); return; }
+  if (mod && (key === '-' || key === '_')) { e.preventDefault(); zoomAt(view.z / 1.25); return; }
+  if (mod && key === '0') { e.preventDefault(); resetView(); return; }
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (!spaceDown) { spaceDown = true; if (!drag) cnv.style.cursor = 'grab'; }
+    return;
+  }
   if (mod) return;
 
   if (key === 'p') setTool('pluma');
@@ -991,8 +1070,12 @@ function setTool(t) {
   if (drawing && t !== 'pluma') finishPath();
   tool = t;
   if (t === 'pluma') { selected = null; selPt = null; }
-  if (cnv) cnv.style.cursor = { pluma: 'crosshair', mover: 'move', puntos: 'default' }[t];
+  toolCursor();
   renderTools(); redraw();
+}
+
+function toolCursor() {
+  if (cnv) cnv.style.cursor = { pluma: 'crosshair', mover: 'move', puntos: 'default' }[tool];
 }
 
 function addLayer() {
@@ -1152,7 +1235,8 @@ function helpText() {
   const d = el('div');
   d.innerHTML =
     '<b>P</b> pluma: clic recto · arrastrar curva · Shift 45° · clic en el 1er punto cierra · Enter/Esc termina<br>' +
-    '<b>V</b> mover: path o imagen · rueda = escalar imagen<br>' +
+    '<b>V</b> mover: path o imagen · Alt + pellizco = escalar imagen<br>' +
+    '<b>pellizco</b> zoom · <b>2 dedos</b> desplazar · <b>espacio</b>+arrastrar mano · <b>⌘0</b> ajustar<br>' +
     '<b>A</b> puntos: anclas y manijas · Alt = manija suelta<br>' +
     '<b>⌫</b> borrar · <b>⌘Z</b> deshacer · <b>⇧⌘Z</b> rehacer · <b>S</b> SVG<br>' +
     'Arrastrá una imagen al lienzo para cargarla en la capa activa.';
@@ -1168,7 +1252,11 @@ function renderTools() {
   const box = document.getElementById('ed-tools');
   if (!box) return;
   box.replaceChildren(...[['pluma', 'P'], ['mover', 'V'], ['puntos', 'A']].map(([t, kk]) =>
-    el('button', { class: tool === t ? 'on' : '', onclick: () => setTool(t) }, `${t} ${kk}`)));
+    el('button', { class: tool === t ? 'on' : '', onclick: () => setTool(t) }, `${t} ${kk}`)),
+    el('div', { class: 'row' }, el('label', {}, 'vista'),
+      el('button', { onclick: () => zoomAt(view.z / 1.25), title: '⌘−' }, '−'),
+      el('button', { onclick: resetView, title: '⌘0 · ajustar a la ventana', id: 'ed-zoom' }, `${Math.round(view.z * 100)}%`),
+      el('button', { onclick: () => zoomAt(view.z * 1.25), title: '⌘+' }, '+')));
 }
 
 function renderLayers() {
@@ -1263,6 +1351,8 @@ function updateCounts() {
   const nP = layers.reduce((s, L) => s + L.paths.length, 0);
   const nQ = layers.reduce((s, L) => s + L.paths.reduce((t, p) => t + p.pts.length, 0), 0);
   c.textContent = `${nP} paths · ${nQ} puntos · lienzo ${W}×${H} mm`;
+  const zb = document.getElementById('ed-zoom');
+  if (zb) zb.textContent = `${Math.round(view.z * 100)}%`;
 }
 
 let statusTimer;
