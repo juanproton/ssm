@@ -1,0 +1,1406 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>editor de capas · quatrichromias</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #e6e6e6; }
+    #gui { position: fixed; top: 10px; left: 10px; z-index: 10;
+           max-height: calc(100% - 20px); overflow-y: auto; }
+    #gui .dg.main { margin: 0; }
+    #stage { position: fixed; top: 0; right: 0; bottom: 0; left: 260px;
+             display: flex; align-items: center; justify-content: center; }
+    #stage canvas { box-shadow: 0 2px 18px rgba(0,0,0,.15); }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/p5@1.5.0/lib/p5.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dat.gui@0.7.9/build/dat.gui.min.js"></script>
+</head>
+<body>
+  <div id="gui"></div>
+  <div id="stage"></div>
+<script>
+// ==========================================================
+//  BASE (adaptado de core.js de quatrichromias)
+// ==========================================================
+// ---------- Formatos de papel (mm) ----------
+const FORMATS = {
+  '30 × 30 cm': { w: 300, h: 300 },
+  '35 × 50 cm': { w: 350, h: 500 },
+};
+
+
+// ---------- Configuración general ----------
+const config = {
+  format: '30 × 30 cm',
+  background: '#fbfaf5',   // rgb(251, 250, 245)
+  layersByColor: true,
+  info: '',
+  exportSVG: () => exportSVG(),
+  chooseFolder: () => chooseSaveFolder(),
+};
+
+let W, H;          // tamaño del papel en mm
+let k = 1;         // píxeles por mm en pantalla
+const GUI_W = 260; // ancho reservado al GUI (igual que #stage left)
+const PAD = 24;    // aire alrededor del canvas
+
+function initTemplate() {
+  createCanvas(10, 10).parent('stage');
+  noLoop();
+  buildGUI();
+  update();
+}
+
+// recalcula tamaño y formas (formato o parámetros cambiaron)
+function update() {
+  ({ w: W, h: H } = FORMATS[config.format]);
+  S.reset();
+  generate();
+  config.info = `${S.count()} paths · ${W}×${H} mm`;
+  layout();
+}
+
+function windowResized() { layout(); }
+
+
+// ==========================================================
+//  GUI (dat.gui, a la izquierda — ver #gui en index.html)
+// ==========================================================
+// La carpeta "sketch" se arma sola a partir de paramsGUI (sketch.js):
+//   [min, max, step, 'etiqueta']  → slider
+//   [['a', 'b', ...], 'etiqueta'] → desplegable
+//   ['etiqueta'] con params booleano → casilla
+//   'color' o ['color', 'etiqueta'] → selector de color
+function buildGUI() {
+  const gui = new dat.GUI({ autoPlace: false, width: GUI_W - 20 });
+  document.getElementById('gui').appendChild(gui.domElement);
+
+  gui.add(config, 'format', Object.keys(FORMATS)).name('tamaño').onChange(update);
+  gui.addColor(config, 'background').name('fondo papel').onChange(() => redraw());
+
+  const f = gui.addFolder('sketch');
+  for (const key of Object.keys(params)) {
+    let spec = (typeof paramsGUI !== 'undefined' && paramsGUI[key]) || [];
+    if (typeof spec === 'string') spec = [spec];
+    let c;
+    if (spec[0] === 'color') {
+      c = f.addColor(params, key).onChange(update);
+      if (spec[1]) c.name(spec[1]);
+      continue;
+    }
+    if (Array.isArray(spec[0])) {
+      c = f.add(params, key, spec[0]).onChange(update);
+      if (spec[1]) c.name(spec[1]);
+    } else if (typeof params[key] === 'boolean') {
+      c = f.add(params, key).onChange(update);
+      if (spec[0]) c.name(spec[0]);
+    } else if (typeof params[key] === 'number' && typeof spec[0] === 'number') {
+      c = f.add(params, key, spec[0], spec[1]);
+      if (spec[2] !== undefined) c.step(spec[2]);
+      c.onFinishChange(update);
+      if (spec[3]) c.name(spec[3]);
+    } else {
+      c = f.add(params, key).onFinishChange(update);
+      if (typeof spec[0] === 'string') c.name(spec[0]);
+    }
+  }
+  f.open();
+
+  const e = gui.addFolder('exportar');
+  e.add(config, 'layersByColor').name('capas por color');
+  e.add(config, 'exportSVG').name('exportar SVG  [S]');
+  e.add(config, 'chooseFolder').name('cambiar carpeta…');
+  e.open();
+
+  const info = gui.add(config, 'info').name('info').listen();
+  info.domElement.querySelector('input').readOnly = true;
+}
+
+
+
+// ==========================================================
+//  S — registro de formas (dibuja en p5 y exporta a SVG)
+// ==========================================================
+const S = (() => {
+  let shapes = [], st, stStack, m, mStack, cur;
+
+  const ID = [1, 0, 0, 1, 0, 0];
+  // matriz [a b c d e f]:  x' = a·x + c·y + e,  y' = b·x + d·y + f
+  const mul = (p, q) => [
+    p[0] * q[0] + p[2] * q[1],
+    p[1] * q[0] + p[3] * q[1],
+    p[0] * q[2] + p[2] * q[3],
+    p[1] * q[2] + p[3] * q[3],
+    p[0] * q[4] + p[2] * q[5] + p[4],
+    p[1] * q[4] + p[3] * q[5] + p[5],
+  ];
+
+  function parseColor(args) {
+    const [r, g, b, a] = color(...args).levels;
+    const hex = '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
+    return { r, g, b, a: a / 255, hex };
+  }
+
+  function reset() {
+    shapes = [];
+    st = { stroke: parseColor(['#000000']), fill: null, weight: 0.3 };
+    stStack = [];
+    m = [...ID];
+    mStack = [];
+    cur = null;
+  }
+
+  const add = (type, g) => shapes.push({ type, g, st: { ...st }, m: [...m] });
+
+  // ---------- dibujo en el canvas con p5 ----------
+  function render() {
+    for (const s of shapes) {
+      push();
+      applyMatrix(...s.m);
+      const { stroke: sc, fill: fc, weight } = s.st;
+      if (sc) { stroke(sc.r, sc.g, sc.b, sc.a * 255); strokeWeight(weight); } else noStroke();
+      if (fc) fill(fc.r, fc.g, fc.b, fc.a * 255); else noFill();
+      strokeCap(ROUND); strokeJoin(ROUND);
+      ellipseMode(CENTER); rectMode(CORNER);
+      const g = s.g;
+      switch (s.type) {
+        case 'line':    line(g.x1, g.y1, g.x2, g.y2); break;
+        case 'rect':    rect(g.x, g.y, g.w, g.h); break;
+        case 'circle':  circle(g.x, g.y, g.d); break;
+        case 'ellipse': ellipse(g.x, g.y, g.w, g.h); break;
+        case 'point':   point(g.x, g.y); break;
+        case 'shape':
+          beginShape();
+          for (const p of g.pts) {
+            if (p[0] === 'V') vertex(p[1], p[2]);
+            else bezierVertex(...p.slice(1));
+          }
+          if (g.close) endShape(CLOSE); else endShape();
+          break;
+      }
+      pop();
+    }
+  }
+
+  // ---------- exportación SVG ----------
+  const n = v => +v.toFixed(3);
+  const op = (name, a) => (a < 1 ? ` ${name}="${n(a)}"` : '');
+
+  function styleAttr(s) {
+    const { stroke: sc, fill: fc, weight } = s.st;
+    if (s.type === 'point') {
+      return sc ? `fill="${sc.hex}"${op('fill-opacity', sc.a)} stroke="none"` : null;
+    }
+    if (!sc && !fc) return null;
+    const strokePart = sc
+      ? `stroke="${sc.hex}" stroke-width="${n(weight)}"${op('stroke-opacity', sc.a)}`
+      : 'stroke="none"';
+    const fillPart = fc ? `fill="${fc.hex}"${op('fill-opacity', fc.a)}` : 'fill="none"';
+    return `${strokePart} ${fillPart}`;
+  }
+
+  function toElement(s) {
+    const sty = styleAttr(s);
+    if (sty === null) return '';
+    const isId = s.m.every((v, i) => Math.abs(v - ID[i]) < 1e-9);
+    const t = isId ? '' : ` transform="matrix(${s.m.map(n).join(' ')})"`;
+    const g = s.g;
+    switch (s.type) {
+      case 'line':
+        return `<line x1="${n(g.x1)}" y1="${n(g.y1)}" x2="${n(g.x2)}" y2="${n(g.y2)}" ${sty}${t}/>`;
+      case 'rect': {
+        const x = Math.min(g.x, g.x + g.w), y = Math.min(g.y, g.y + g.h);
+        return `<rect x="${n(x)}" y="${n(y)}" width="${n(Math.abs(g.w))}" height="${n(Math.abs(g.h))}" ${sty}${t}/>`;
+      }
+      case 'circle':
+        return `<circle cx="${n(g.x)}" cy="${n(g.y)}" r="${n(Math.abs(g.d) / 2)}" ${sty}${t}/>`;
+      case 'ellipse':
+        return `<ellipse cx="${n(g.x)}" cy="${n(g.y)}" rx="${n(Math.abs(g.w) / 2)}" ry="${n(Math.abs(g.h) / 2)}" ${sty}${t}/>`;
+      case 'point':
+        return `<circle cx="${n(g.x)}" cy="${n(g.y)}" r="${n(s.st.weight / 2)}" ${sty}${t}/>`;
+      case 'shape': {
+        if (!g.pts.length) return '';
+        if (g.pts.every(p => p[0] === 'V')) {
+          const pts = g.pts.map(p => `${n(p[1])},${n(p[2])}`).join(' ');
+          return `<${g.close ? 'polygon' : 'polyline'} points="${pts}" ${sty}${t}/>`;
+        }
+        const d = g.pts.map((p, i) => {
+          if (p[0] === 'V') return `${i === 0 ? 'M' : 'L'}${n(p[1])} ${n(p[2])}`;
+          return `C${p.slice(1).map(n).join(' ')}`;
+        }).join(' ') + (g.close ? ' Z' : '');
+        return `<path d="${d}" ${sty}${t}/>`;
+      }
+    }
+    return '';
+  }
+
+  function toSVG(w, h, byColor) {
+    const common = 'stroke-linecap="round" stroke-linejoin="round"';
+    let body = '';
+    if (byColor) {
+      const layers = new Map();
+      for (const s of shapes) {
+        const key = (s.st.stroke || s.st.fill || { hex: 'none' }).hex;
+        if (!layers.has(key)) layers.set(key, []);
+        layers.get(key).push(toElement(s));
+      }
+      let i = 1;
+      for (const [hex, els] of layers) {
+        const label = `${i++}-${hex.replace('#', '')}`;
+        body += `  <g id="layer-${label}" inkscape:groupmode="layer" inkscape:label="${label}" ${common}>\n`;
+        body += els.filter(Boolean).map(e => '    ' + e).join('\n') + '\n  </g>\n';
+      }
+    } else {
+      body += `  <g ${common}>\n`;
+      body += shapes.map(toElement).filter(Boolean).map(e => '    ' + e).join('\n') + '\n  </g>\n';
+    }
+    return `<?xml version="1.0" encoding="UTF-8"?>\n` +
+      `<svg xmlns="http://www.w3.org/2000/svg" ` +
+      `xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" ` +
+      `width="${w}mm" height="${h}mm" viewBox="0 0 ${w} ${h}">\n` +
+      body + `</svg>\n`;
+  }
+
+  return {
+    reset, render, toSVG,
+    count: () => shapes.length,
+    // estilo
+    stroke: (...a) => { st.stroke = parseColor(a); },
+    noStroke: () => { st.stroke = null; },
+    fill: (...a) => { st.fill = parseColor(a); },
+    noFill: () => { st.fill = null; },
+    strokeWeight: w => { st.weight = w; },
+    // transformaciones
+    push: () => { stStack.push({ ...st }); mStack.push([...m]); },
+    pop: () => { st = stStack.pop(); m = mStack.pop(); },
+    translate: (x, y) => { m = mul(m, [1, 0, 0, 1, x, y]); },
+    rotate: a => { const c = Math.cos(a), s = Math.sin(a); m = mul(m, [c, s, -s, c, 0, 0]); },
+    scale: (sx, sy = sx) => { m = mul(m, [sx, 0, 0, sy, 0, 0]); },
+    // formas
+    line: (x1, y1, x2, y2) => add('line', { x1, y1, x2, y2 }),
+    rect: (x, y, w, h = w) => add('rect', { x, y, w, h }),
+    square: (x, y, s) => add('rect', { x, y, w: s, h: s }),
+    circle: (x, y, d) => add('circle', { x, y, d }),
+    ellipse: (x, y, w, h = w) => add('ellipse', { x, y, w, h }),
+    point: (x, y) => add('point', { x, y }),
+    beginShape: () => { cur = []; },
+    vertex: (x, y) => { cur.push(['V', x, y]); },
+    bezierVertex: (x2, y2, x3, y3, x4, y4) => { cur.push(['B', x2, y2, x3, y3, x4, y4]); },
+    endShape: mode => { add('shape', { pts: cur, close: mode === CLOSE }); cur = null; },
+    polyline: (pts, close = false) =>
+      add('shape', { pts: pts.map(p => ['V', p[0], p[1]]), close }),
+  };
+})();
+
+
+
+// ==========================================================
+//  EXPORTAR
+// ==========================================================
+// El SVG se guarda directo en la carpeta del sketch (Chrome/Edge).
+// La primera vez el navegador pide elegir la carpeta: elige la carpeta
+// de este sketch. Queda recordada para las siguientes exportaciones.
+// En navegadores sin soporte se descarga como siempre.
+async function exportSVG() {
+  const svg = S.toSVG(W, H, config.layersByColor);
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  const name = `editor-capas_${W}x${H}mm_${stamp}.svg`;
+
+  if (SAVE.supported) {
+    try {
+      const folder = await SAVE.write(name, svg);
+      config.info = `guardado en ${folder}/`;
+      console.log(`SVG guardado: ${folder}/${name}`);
+      return;
+    } catch (err) {
+      if (err.name === 'AbortError') return;        // se canceló el selector
+      console.warn('No se pudo guardar en la carpeta, se descarga:', err);
+    }
+  }
+  downloadFile(name, svg);
+}
+
+async function chooseSaveFolder() {
+  if (!SAVE.supported) { console.warn('Este navegador no permite elegir carpeta.'); return; }
+  try {
+    const d = await SAVE.pick();
+    config.info = `carpeta: ${d.name}/`;
+  } catch (err) {
+    if (err.name !== 'AbortError') console.warn(err);
+  }
+}
+
+function downloadFile(name, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'image/svg+xml' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// Carpeta de guardado: File System Access API + IndexedDB (una por sketch)
+const SAVE = (() => {
+  const DB = 'quatrichromias-export', STORE = 'dirs', KEY = location.pathname;
+  let dir = null;
+
+  function idb(mode, fn) {
+    return new Promise((resolve, reject) => {
+      const open = indexedDB.open(DB, 1);
+      open.onupgradeneeded = () => open.result.createObjectStore(STORE);
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const tx = open.result.transaction(STORE, mode);
+        const req = fn(tx.objectStore(STORE));
+        tx.oncomplete = () => resolve(req && req.result);
+        tx.onerror = () => reject(tx.error);
+      };
+    });
+  }
+
+  async function pick() {
+    dir = await window.showDirectoryPicker({ id: 'quatrichromias', mode: 'readwrite' });
+    try { await idb('readwrite', s => s.put(dir, KEY)); } catch (e) { /* sin memoria */ }
+    return dir;
+  }
+
+  async function getDir() {
+    if (!dir) { try { dir = await idb('readonly', s => s.get(KEY)); } catch (e) { dir = null; } }
+    if (dir) {
+      const opts = { mode: 'readwrite' };
+      if ((await dir.queryPermission(opts)) === 'granted' ||
+          (await dir.requestPermission(opts)) === 'granted') return dir;
+    }
+    return pick();
+  }
+
+  async function write(name, text) {
+    const d = await getDir();
+    const fh = await d.getFileHandle(name, { create: true });
+    const w = await fh.createWritable();
+    await w.write(text);
+    await w.close();
+    return d.name;
+  }
+
+  return { supported: 'showDirectoryPicker' in window, pick, write };
+})();
+
+
+/* ==========================================================
+   quatrichromias — EDITOR DE CAPAS (mini Illustrator)
+   ----------------------------------------------------------
+   Para calcar / dibujar paths sobre imágenes y exportarlos a
+   SVG para el plotter.
+
+   • Capas (panel derecho): agregar, borrar, subir/bajar,
+     mostrar/ocultar, bloquear, opacidad, color y pluma.
+   • Cada capa puede tener UNA imagen de referencia: cargarla
+     (botón o arrastrando el archivo al lienzo), moverla,
+     cambiarle el tamaño (rueda del mouse con Mover, o el
+     ancho en mm del panel). La imagen NO se exporta: es solo
+     referencia. Se exportan los paths de las capas visibles.
+   • Herramientas:
+       [P] Pluma   clic = punto recto · clic+arrastrar = punto curvo
+                   Shift = ángulos de 45° · clic en el primer punto = cerrar
+                   Enter / Esc / clic en el último punto = terminar
+                   clic en la punta de un path abierto = continuarlo
+       [V] Mover   arrastrar path o imagen · rueda = escalar imagen
+       [A] Puntos  arrastrar anclas y manijas (Alt = manijas independientes,
+                   Alt+arrastrar un ancla = sacarle manijas nuevas)
+     Borrar (⌫): último punto mientras dibujás, o lo seleccionado.
+     Cmd/Ctrl+Z deshacer · Cmd/Ctrl+Shift+Z rehacer · [S] exportar SVG
+   • Tamaño del lienzo: GUI izquierdo → tamaño "personalizado"
+     y ancho / alto en mm (o el botón "lienzo = proporción imagen").
+   • Todo se autoguarda en el navegador; "guardar proyecto"
+     baja un .json con capas, paths e imágenes.
+
+   Versión en un solo archivo: p5.js y dat.gui se cargan de
+   un CDN; la parte de core.js que usa el editor está abajo.
+   ========================================================== */
+
+// ---------- Parámetros del sketch ----------
+const params = {
+  ancho: 300,   // mm (solo con tamaño "personalizado")
+  alto: 300,    // mm
+};
+
+const paramsGUI = {
+  ancho: [20, 1500, 1, 'ancho lienzo (mm)'],
+  alto:  [20, 1500, 1, 'alto lienzo (mm)'],
+};
+
+// formato extra para el desplegable "tamaño" del GUI
+const CUSTOM = 'personalizado';
+FORMATS[CUSTOM] = { w: 300, h: 300 };
+
+
+// ==========================================================
+//  ESTADO DEL EDITOR
+// ==========================================================
+let layers = [];        // de abajo hacia arriba
+let active = 0;         // índice de la capa activa
+let tool = 'pluma';     // 'pluma' | 'mover' | 'puntos'
+let drawing = null;     // path en construcción
+let selected = null;    // path seleccionado
+let selPt = null;       // ancla seleccionada (herramienta puntos)
+let drag = null;        // operación de arrastre en curso
+let hover = null;       // mouse en mm
+let shiftDown = false, altDown = false;
+let undoStack = [], redoStack = [];
+let lastWheelUndo = 0;
+let uid = 1;
+let cnv, gui;
+
+const UI_W = 250;            // ancho del panel derecho (px)
+const TOL = 7;               // tolerancia de clic (px)
+const SEL = '#1f8fff';       // color de selección
+const STORE_KEY = 'quatrichromias-editor-capas:' + location.pathname;
+
+function newLayer(name) {
+  const id = uid++;
+  return {
+    id, name: name || `capa ${id}`,
+    visible: true, locked: false, opacity: 100,
+    color: '#1a1a1a', pen: 0.3,
+    img: null, imgSrc: null, ix: 0, iy: 0, iw: 100,   // imagen en mm
+    paths: [],   // { pts: [{x,y, ix,iy, ox,oy}], closed }
+  };
+}
+
+// punto: (x,y) ancla; (ix,iy) manija de entrada y (ox,oy) de salida, relativas
+const mkPt = m => ({ x: m.x, y: m.y, ix: 0, iy: 0, ox: 0, oy: 0 });
+const imgH = L => L.img ? L.iw * L.img.height / L.img.width : 0;
+const layerOf = p => layers.find(L => L.paths.includes(p));
+
+
+// ==========================================================
+//  SETUP
+// ==========================================================
+function setup() {
+  captureGUI();
+  config.format = CUSTOM;
+  layers = [newLayer('imagen'), newLayer('trazo')];
+  layers[0].opacity = 50;
+  active = 1;
+  restoreLocal();
+
+  initTemplate();   // canvas, GUI y primer generate()
+
+  cnv = document.querySelector('#stage canvas');
+  buildPanel();
+  bindEvents();
+  setTool(tool);
+}
+
+
+// ==========================================================
+//  GENERATE — registra en S los paths (es lo que se exporta)
+// ==========================================================
+function generate() {
+  if (config.format === CUSTOM) {
+    W = params.ancho; H = params.alto;
+    FORMATS[CUSTOM].w = W; FORMATS[CUSTOM].h = H;
+  }
+  for (const L of layers) {
+    if (!L.visible) continue;
+    S.stroke(L.color);
+    S.noFill();
+    S.strokeWeight(L.pen);
+    for (const p of L.paths) tracePath(p, S);
+  }
+}
+
+// recorre un path con cualquier API de dibujo (S o p5)
+function tracePath(p, g) {
+  const P = p.pts, n = P.length;
+  if (n < 2) return;
+  g.beginShape();
+  g.vertex(P[0].x, P[0].y);
+  const segs = p.closed ? n : n - 1;
+  for (let i = 0; i < segs; i++) {
+    const a = P[i], b = P[(i + 1) % n];
+    const straight = !a.ox && !a.oy && !b.ix && !b.iy;
+    if (straight) {
+      if (!(p.closed && i === n - 1)) g.vertex(b.x, b.y);   // el cierre recto lo hace CLOSE
+    } else {
+      g.bezierVertex(a.x + a.ox, a.y + a.oy, b.x + b.ix, b.y + b.iy, b.x, b.y);
+    }
+  }
+  if (p.closed) g.endShape(CLOSE); else g.endShape();
+}
+
+const P5 = {
+  beginShape: () => beginShape(),
+  vertex: (x, y) => vertex(x, y),
+  bezierVertex: (...a) => bezierVertex(...a),
+  endShape: m => (m === undefined ? endShape() : endShape(m)),
+};
+
+// S siempre al día con los paths (para exportar en cualquier momento)
+function syncS() {
+  S.reset();
+  generate();
+  config.info = `${S.count()} paths · ${W}×${H} mm`;
+  updateCounts();
+}
+
+
+// ==========================================================
+//  DIBUJO EN PANTALLA 
+// ==========================================================
+function draw() {
+  background(config.background);
+  push();
+  scale(k);
+  const ctx = drawingContext;
+  for (const L of layers) {
+    if (!L.visible) continue;
+    ctx.globalAlpha = L.opacity / 100;
+    if (L.img) image(L.img, L.ix, L.iy, L.iw, imgH(L));
+    noFill();
+    stroke(L.color);
+    strokeWeight(Math.max(L.pen, 1 / k));
+    strokeCap(ROUND); strokeJoin(ROUND);
+    for (const p of L.paths) tracePath(p, P5);
+    ctx.globalAlpha = 1;
+  }
+  pop();
+  drawOverlay();
+}
+
+function drawOverlay() {
+  const L = layers[active];
+  push();
+  // marco de la imagen de la capa activa
+  if (L && L.img && L.visible && tool === 'mover') {
+    drawingContext.setLineDash([4, 4]);
+    rectMode(CORNER); noFill(); stroke(SEL); strokeWeight(1);
+    rect(L.ix * k, L.iy * k, L.iw * k, imgH(L) * k);
+    drawingContext.setLineDash([]);
+  }
+  // anclas de toda la capa activa con la herramienta puntos
+  if (L && L.visible && tool === 'puntos') {
+    for (const p of L.paths) if (p !== selected) for (const q of p.pts) anchor(q, false);
+  }
+  // path seleccionado
+  if (selected && tool !== 'pluma') {
+    outlinePath(selected);
+    for (const q of selected.pts) {
+      if (tool === 'puntos') handles(q);
+      anchor(q, q === selPt);
+    }
+  }
+  // path en construcción
+  if (drawing) {
+    const P = drawing.pts, last = P[P.length - 1];
+    outlinePath(drawing);
+    if (hover && !drag) {
+      const h = shiftDown ? snap45(last, hover) : hover;
+      noFill(); stroke(SEL); strokeWeight(1);
+      bezier(last.x * k, last.y * k, (last.x + last.ox) * k, (last.y + last.oy) * k,
+             h.x * k, h.y * k, h.x * k, h.y * k);
+    }
+    handles(last);
+    for (const q of P) anchor(q, q === last);
+    if (hover && P.length >= 2 && near(hover, P[0])) {
+      noFill(); stroke(SEL); strokeWeight(1.5);
+      circle(P[0].x * k, P[0].y * k, 16);
+    }
+  }
+  pop();
+}
+
+function anchor(q, filled) {
+  rectMode(CENTER); stroke(SEL); strokeWeight(1);
+  if (filled) fill(SEL); else fill(255);
+  square(q.x * k, q.y * k, 6);
+}
+
+function handles(q) {
+  for (const [hx, hy] of [[q.ix, q.iy], [q.ox, q.oy]]) {
+    if (!hx && !hy) continue;
+    stroke(SEL); strokeWeight(1);
+    line(q.x * k, q.y * k, (q.x + hx) * k, (q.y + hy) * k);
+    noStroke(); fill(SEL);
+    circle((q.x + hx) * k, (q.y + hy) * k, 6);
+  }
+}
+
+function outlinePath(p) {
+  push();
+  scale(k);
+  noFill(); stroke(SEL); strokeWeight(1 / k);
+  tracePath(p, P5);
+  pop();
+}
+
+
+// ==========================================================
+//  LAYOUT (reserva el panel derecho)
+// ==========================================================
+function layout() {
+  k = Math.min((windowWidth - GUI_W - UI_W - PAD * 2) / W,
+               (windowHeight - PAD * 2) / H);
+  resizeCanvas(Math.floor(W * k), Math.floor(H * k));
+  updateCounts();
+  redraw();
+}
+
+
+
+// ==========================================================
+//  MOUSE
+// ==========================================================
+function evMM(e) {
+  const r = cnv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / k, y: (e.clientY - r.top) / k };
+}
+const near = (m, q, tol = TOL) => Math.hypot(m.x - q.x, m.y - q.y) < tol / k;
+
+function snap45(a, m) {
+  const ang = Math.round(Math.atan2(m.y - a.y, m.x - a.x) / (Math.PI / 4)) * (Math.PI / 4);
+  const len = Math.hypot(m.x - a.x, m.y - a.y);
+  return { x: a.x + Math.cos(ang) * len, y: a.y + Math.sin(ang) * len };
+}
+
+function editable(L, quiet) {
+  if (!L) return false;
+  if (L.locked) { if (!quiet) status(`"${L.name}" está bloqueada`); return false; }
+  if (!L.visible) { if (!quiet) status(`"${L.name}" está oculta`); return false; }
+  return true;
+}
+
+function bindEvents() {
+  cnv.addEventListener('mousedown', onDown);
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+  cnv.addEventListener('mouseleave', () => { hover = null; redraw(); });
+  cnv.addEventListener('wheel', onWheel, { passive: false });
+  window.addEventListener('keydown', onKey);
+  window.addEventListener('keyup', e => { shiftDown = e.shiftKey; altDown = e.altKey; });
+  // arrastrar un archivo de imagen al lienzo
+  const stage = document.getElementById('stage');
+  stage.addEventListener('dragover', e => e.preventDefault());
+  stage.addEventListener('drop', e => {
+    e.preventDefault();
+    const f = e.dataTransfer.files[0];
+    if (f && f.type.startsWith('image/')) loadImageFile(f);
+  });
+}
+
+function onDown(e) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  const m = evMM(e);
+  hover = m; shiftDown = e.shiftKey; altDown = e.altKey;
+  const L = layers[active];
+  if (tool === 'pluma') penDown(m, L);
+  else if (tool === 'mover') moveDown(m, L);
+  else if (tool === 'puntos') pointsDown(m, L);
+  redraw();
+}
+
+// ---------- pluma ----------
+function penDown(m, L) {
+  if (!editable(L)) return;
+  if (drawing) {
+    const P = drawing.pts, first = P[0], last = P[P.length - 1];
+    if (P.length >= 2 && near(m, first)) {          // cerrar
+      pushUndo();
+      drawing.closed = true;
+      finishPath();
+      return;
+    }
+    if (near(m, last)) { finishPath(); return; }     // doble clic / clic en el último
+    pushUndo();
+    const pt = mkPt(shiftDown ? snap45(last, m) : m);
+    P.push(pt);
+    drag = { type: 'newHandle', pt };
+    return;
+  }
+  // ¿clic en la punta de un path abierto? → continuarlo
+  for (const p of [...L.paths].reverse()) {
+    if (p.closed || p.pts.length < 1) continue;
+    const P = p.pts;
+    if (near(m, P[P.length - 1]) || near(m, P[0])) {
+      pushUndo();
+      if (!near(m, P[P.length - 1])) {               // era el primero: invertir
+        P.reverse();
+        for (const q of P) [q.ix, q.iy, q.ox, q.oy] = [q.ox, q.oy, q.ix, q.iy];
+      }
+      drawing = p; selected = null;
+      status('continuando path');
+      return;
+    }
+  }
+  pushUndo();
+  drawing = { pts: [mkPt(m)], closed: false };
+  L.paths.push(drawing);
+  selected = null;
+  drag = { type: 'newHandle', pt: drawing.pts[0] };
+}
+
+function finishPath() {
+  if (!drawing) return;
+  const L = layerOf(drawing);
+  if (L && drawing.pts.length < 2) L.paths.splice(L.paths.indexOf(drawing), 1);
+  drawing = null;
+  drag = null;
+  syncS(); saveLocal(); renderLayers(); redraw();
+}
+
+// ---------- mover ----------
+function hitPath(m, L) {
+  const tol = TOL / k;
+  for (const p of [...L.paths].reverse()) {
+    const s = samplePath(p);
+    for (let i = 0; i < s.length - 1; i++) if (distSeg(m, s[i], s[i + 1]) < tol) return p;
+  }
+  return null;
+}
+const inImage = (m, L) => L.img && m.x >= L.ix && m.x <= L.ix + L.iw && m.y >= L.iy && m.y <= L.iy + imgH(L);
+
+function moveDown(m, L) {
+  // primero la capa activa, después las demás de arriba hacia abajo
+  const order = [active, ...layers.map((_, i) => i).reverse().filter(i => i !== active)];
+  for (const i of order) {
+    const C = layers[i];
+    if (!editable(C, true)) continue;
+    const hit = hitPath(m, C);
+    if (hit) {
+      if (i !== active) setActive(i);
+      selected = hit; selPt = null;
+      pushUndo();
+      drag = { type: 'path', p: hit, last: m };
+      return;
+    }
+  }
+  selected = null; selPt = null;
+  for (const i of order) {
+    const C = layers[i];
+    if (!C.img || !C.visible || !inImage(m, C)) continue;
+    if (!editable(C, i !== active)) { if (i === active) return; continue; }
+    if (i !== active) setActive(i);
+    pushUndo();
+    drag = { type: 'image', L: C, off: { x: m.x - C.ix, y: m.y - C.iy } };
+    return;
+  }
+  if (L && L.locked) editable(L);
+}
+
+// ---------- puntos ----------
+function pointsDown(m, L) {
+  if (!editable(L)) return;
+  // manijas del path seleccionado
+  if (selected && L.paths.includes(selected)) {
+    for (const q of selected.pts) {
+      for (const h of ['o', 'i']) {
+        const hx = q[h + 'x'], hy = q[h + 'y'];
+        if ((hx || hy) && near(m, { x: q.x + hx, y: q.y + hy })) {
+          pushUndo();
+          selPt = q;
+          drag = { type: 'handle', pt: q, h };
+          return;
+        }
+      }
+    }
+  }
+  // anclas
+  const paths = selected && L.paths.includes(selected)
+    ? [selected, ...L.paths.filter(p => p !== selected)] : [...L.paths].reverse();
+  for (const p of paths) {
+    for (const q of p.pts) {
+      if (!near(m, q)) continue;
+      selected = p; selPt = q;
+      pushUndo();
+      if (altDown) { q.ix = q.iy = q.ox = q.oy = 0; drag = { type: 'newHandle', pt: q }; }
+      else drag = { type: 'anchor', pt: q, off: { x: m.x - q.x, y: m.y - q.y } };
+      return;
+    }
+  }
+  selected = hitPath(m, L);
+  selPt = null;
+}
+
+function onMove(e) {
+  const overCanvas = e.target === cnv;
+  if (!overCanvas && !drag) return;
+  const m = evMM(e);
+  hover = m; shiftDown = e.shiftKey; altDown = e.altKey;
+  if (drag) dragTo(m);
+  redraw();
+}
+
+function dragTo(m) {
+  const d = drag;
+  if (d.type === 'newHandle') {
+    const q = d.pt;
+    let dx = m.x - q.x, dy = m.y - q.y;
+    if (Math.hypot(dx, dy) < 2 / k) dx = dy = 0;
+    q.ox = dx; q.oy = dy; q.ix = -dx; q.iy = -dy;
+  } else if (d.type === 'handle') {
+    const q = d.pt, h = d.h, o = h === 'o' ? 'i' : 'o';
+    const dx = m.x - q.x, dy = m.y - q.y;
+    q[h + 'x'] = dx; q[h + 'y'] = dy;
+    if (!altDown) {                     // espejo, conservando el largo de la otra manija
+      const lo = Math.hypot(q[o + 'x'], q[o + 'y']), ld = Math.hypot(dx, dy);
+      if (lo > 0 && ld > 0) { q[o + 'x'] = -dx / ld * lo; q[o + 'y'] = -dy / ld * lo; }
+    }
+  } else if (d.type === 'anchor') {
+    d.pt.x = m.x - d.off.x; d.pt.y = m.y - d.off.y;
+  } else if (d.type === 'path') {
+    const dx = m.x - d.last.x, dy = m.y - d.last.y;
+    for (const q of d.p.pts) { q.x += dx; q.y += dy; }
+    d.last = m;
+  } else if (d.type === 'image') {
+    d.L.ix = m.x - d.off.x; d.L.iy = m.y - d.off.y;
+  }
+}
+
+function onUp() {
+  if (!drag) return;
+  const t = drag.type;
+  drag = null;
+  syncS(); saveLocal();
+  if (t === 'image') renderProps();
+  redraw();
+}
+
+function onWheel(e) {
+  if (tool !== 'mover') return;
+  const L = layers[active];
+  if (!L || !L.img || !editable(L)) return;
+  e.preventDefault();
+  const m = evMM(e);
+  if (performance.now() - lastWheelUndo > 600) pushUndo();
+  lastWheelUndo = performance.now();
+  const f = Math.exp(-e.deltaY * 0.0015);
+  L.ix = m.x - (m.x - L.ix) * f;
+  L.iy = m.y - (m.y - L.iy) * f;
+  L.iw *= f;
+  renderProps(); saveLocal(); redraw();
+}
+
+
+// ==========================================================
+//  TECLADO
+// ==========================================================
+function onKey(e) {
+  const a = document.activeElement;
+  if (a && (a.tagName === 'TEXTAREA' || a.tagName === 'SELECT' ||
+      (a.tagName === 'INPUT' && !['range', 'checkbox', 'button', 'file'].includes(a.type)))) return;
+  shiftDown = e.shiftKey; altDown = e.altKey;
+  const mod = e.metaKey || e.ctrlKey;
+  const key = e.key.toLowerCase();
+
+  if (mod && key === 'z') {
+    e.preventDefault();
+    if (e.shiftKey) redo();
+    else if (drawing) removeLastPoint();
+    else undo();
+    return;
+  }
+  if (mod && key === 's') { e.preventDefault(); exportSVG(); return; }
+  if (mod) return;
+
+  if (key === 'p') setTool('pluma');
+  else if (key === 'v') setTool('mover');
+  else if (key === 'a') setTool('puntos');
+  else if (key === 's') exportSVG();
+  else if (key === 'enter' || key === 'escape') {
+    if (drawing) finishPath();
+    else if (key === 'escape') { selected = null; selPt = null; redraw(); }
+  } else if (key === 'backspace' || key === 'delete') {
+    e.preventDefault();
+    if (drawing) removeLastPoint();
+    else deleteSelection();
+  }
+}
+
+function removeLastPoint() {
+  if (!drawing) return;
+  drawing.pts.pop();
+  if (!drawing.pts.length) {
+    const L = layerOf(drawing);
+    if (L) L.paths.splice(L.paths.indexOf(drawing), 1);
+    drawing = null;
+  }
+  syncS(); saveLocal(); redraw();
+}
+
+function deleteSelection() {
+  if (!selected) return;
+  const L = layerOf(selected);
+  if (!editable(L)) return;
+  pushUndo();
+  if (selPt && tool === 'puntos') {
+    selected.pts.splice(selected.pts.indexOf(selPt), 1);
+    selPt = null;
+    if (selected.pts.length < 2) { L.paths.splice(L.paths.indexOf(selected), 1); selected = null; }
+  } else {
+    L.paths.splice(L.paths.indexOf(selected), 1);
+    selected = null;
+  }
+  syncS(); saveLocal(); renderLayers(); redraw();
+}
+
+
+// ==========================================================
+//  DESHACER / REHACER
+// ==========================================================
+const clonePaths = ps => ps.map(p => ({ closed: p.closed, pts: p.pts.map(q => ({ ...q })) }));
+const snapshot = () => ({ active, layers: layers.map(L => ({ ...L, paths: clonePaths(L.paths) })) });
+
+function pushUndo() {
+  undoStack.push(snapshot());
+  if (undoStack.length > 150) undoStack.shift();
+  redoStack = [];
+}
+
+function restoreSnap(s) {
+  // vuelven paths, imágenes y orden de capas; el aspecto actual de cada capa se mantiene
+  layers = s.layers.map(o => {
+    const cur = layers.find(L => L.id === o.id);
+    const keep = cur ? { visible: cur.visible, locked: cur.locked, opacity: cur.opacity,
+                         color: cur.color, pen: cur.pen, name: cur.name } : {};
+    return { ...o, ...keep, paths: clonePaths(o.paths) };
+  });
+  active = Math.min(s.active, layers.length - 1);
+  drawing = null; selected = null; selPt = null; drag = null;
+  renderPanel(); syncS(); saveLocal(); redraw();
+}
+
+function undo() { if (undoStack.length) { redoStack.push(snapshot()); restoreSnap(undoStack.pop()); } }
+function redo() { if (redoStack.length) { undoStack.push(snapshot()); restoreSnap(redoStack.pop()); } }
+
+
+// ==========================================================
+//  CAPAS E IMÁGENES
+// ==========================================================
+function setActive(i) {
+  if (drawing) finishPath();
+  active = i;
+  selected = null; selPt = null;
+  renderPanel(); redraw();
+}
+
+function setTool(t) {
+  if (drawing && t !== 'pluma') finishPath();
+  tool = t;
+  if (t === 'pluma') { selected = null; selPt = null; }
+  if (cnv) cnv.style.cursor = { pluma: 'crosshair', mover: 'move', puntos: 'default' }[t];
+  renderTools(); redraw();
+}
+
+function addLayer() {
+  pushUndo();
+  layers.splice(active + 1, 0, newLayer());
+  setActive(active + 1);
+  saveLocal();
+}
+
+function deleteLayer() {
+  if (drawing) finishPath();
+  pushUndo();
+  layers.splice(active, 1);
+  if (!layers.length) layers.push(newLayer());
+  active = Math.max(0, Math.min(active, layers.length - 1));
+  selected = null; selPt = null;
+  renderPanel(); syncS(); saveLocal(); redraw();
+}
+
+function moveLayer(dir) {
+  const j = active + dir;
+  if (j < 0 || j >= layers.length) return;
+  pushUndo();
+  [layers[active], layers[j]] = [layers[j], layers[active]];
+  active = j;
+  renderPanel(); syncS(); saveLocal(); redraw();
+}
+
+function loadImageFile(file) {
+  let L = layers[active];
+  if (!L || L.locked) {                       // capa bloqueada: va a una capa nueva
+    pushUndo();
+    L = newLayer();
+    layers.splice(active + 1, 0, L);
+    active++;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const src = reader.result;
+    loadImage(src, img => {
+      pushUndo();
+      L.img = img; L.imgSrc = src;
+      fitImage(L);
+      if (/^capa \d+$/.test(L.name)) L.name = file.name.replace(/\.[^.]+$/, '');
+      status(`imagen cargada: ${img.width}×${img.height} px`);
+      renderPanel(); saveLocal(); redraw();
+    }, () => status('no se pudo leer la imagen'));
+  };
+  reader.readAsDataURL(file);
+}
+
+function fitImage(L) {
+  const ar = L.img.height / L.img.width;
+  L.iw = Math.min(W, H / ar);
+  L.ix = (W - L.iw) / 2;
+  L.iy = (H - L.iw * ar) / 2;
+}
+
+// lienzo con la proporción de la imagen (mismo ancho actual) e imagen a sangre
+function canvasFromImage(L) {
+  pushUndo();
+  const ar = L.img.height / L.img.width;
+  config.format = CUSTOM;
+  params.ancho = Math.round(W);
+  params.alto = Math.round(W * ar);
+  refreshGUI();
+  update();                 // recalcula W, H, layout
+  L.ix = 0; L.iy = 0; L.iw = W;
+  syncS(); renderPanel(); saveLocal(); redraw();
+}
+
+
+// ==========================================================
+//  PANEL DERECHO (HTML)
+// ==========================================================
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [a, v] of Object.entries(attrs)) {
+    if (a.startsWith('on')) e.addEventListener(a.slice(2), v);
+    else if (a === 'class') e.className = v;
+    else if (a === 'style') e.style.cssText = v;
+    else if (a in e) e[a] = v;
+    else e.setAttribute(a, v);
+  }
+  for (const c of kids) if (c != null) e.append(c);
+  return e;
+}
+
+function buildPanel() {
+  document.head.append(el('style', {}, `
+    #stage { right: ${UI_W}px !important; }
+    #ed { position: fixed; top: 10px; right: 10px; bottom: 10px; width: ${UI_W - 20}px;
+          overflow-y: auto; background: #1a1a1a; color: #eee; z-index: 10;
+          font: 11px 'Lucida Grande', sans-serif; user-select: none; }
+    #ed h3 { margin: 0; padding: 6px 8px; font-size: 11px; font-weight: normal;
+             background: #000; color: #eee; letter-spacing: .03em; }
+    #ed .sec { padding: 6px 8px 8px; border-bottom: 1px solid #2c2c2c; }
+    #ed button { background: #303030; color: #eee; border: 1px solid #444; border-radius: 2px;
+                 font: inherit; padding: 4px 6px; cursor: pointer; margin: 2px 2px 2px 0; }
+    #ed button:hover { background: #3c3c3c; }
+    #ed button.on { background: ${SEL}; border-color: ${SEL}; color: #fff; }
+    #ed .tools button { width: 31%; }
+    #ed .lay { display: flex; align-items: center; gap: 4px; padding: 3px 4px;
+               border-left: 3px solid transparent; cursor: pointer; }
+    #ed .lay:hover { background: #262626; }
+    #ed .lay.act { background: #2b3a4e; border-left-color: ${SEL}; }
+    #ed .lay .ic { width: 18px; text-align: center; opacity: .15; cursor: pointer; }
+    #ed .lay .ic.on { opacity: 1; }
+    #ed .lay .nm { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    #ed .lay .sw { width: 10px; height: 10px; border: 1px solid #555; }
+    #ed .lay .tag { color: #888; font-size: 10px; }
+    #ed .row { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+    #ed .row label { width: 62px; color: #bbb; flex: none; }
+    #ed .row input[type=text], #ed .row input[type=number] {
+      flex: 1; min-width: 0; background: #303030; color: #2fa1d6; border: 0; padding: 3px 4px; font: inherit; }
+    #ed .row input[type=range] { flex: 1; min-width: 0; }
+    #ed .row input[type=color] { width: 40px; height: 20px; border: 0; padding: 0; background: none; }
+    #ed .row .val { width: 28px; text-align: right; color: #2fa1d6; }
+    #ed .muted { color: #888; line-height: 1.5; }
+    #ed .help { color: #999; line-height: 1.55; }
+    #ed .help b { color: #ddd; font-weight: normal; }
+    #ed-status { color: #ffd400; min-height: 14px; }
+  `));
+
+  const fileImg = el('input', { type: 'file', accept: 'image/*', style: 'display:none', id: 'ed-file-img',
+    onchange: e => { if (e.target.files[0]) loadImageFile(e.target.files[0]); e.target.value = ''; } });
+  const fileProj = el('input', { type: 'file', accept: '.json,application/json', style: 'display:none', id: 'ed-file-proj',
+    onchange: e => { if (e.target.files[0]) openProject(e.target.files[0]); e.target.value = ''; } });
+
+  document.body.append(el('div', { id: 'ed' },
+    el('h3', {}, 'herramientas'),
+    el('div', { class: 'sec tools', id: 'ed-tools' }),
+    el('h3', {}, 'capas'),
+    el('div', { class: 'sec' },
+      el('button', { onclick: addLayer, title: 'nueva capa arriba de la activa' }, '+ capa'),
+      el('button', { onclick: () => moveLayer(1), title: 'subir' }, '▲'),
+      el('button', { onclick: () => moveLayer(-1), title: 'bajar' }, '▼'),
+      el('button', { onclick: deleteLayer, title: 'borrar capa activa' }, 'borrar'),
+      el('div', { id: 'ed-layers', style: 'margin-top:4px' })),
+    el('h3', { id: 'ed-props-title' }, 'capa activa'),
+    el('div', { class: 'sec', id: 'ed-props' }),
+    el('h3', {}, 'proyecto'),
+    el('div', { class: 'sec' },
+      el('button', { onclick: saveProject }, 'guardar proyecto'),
+      el('button', { onclick: () => fileProj.click() }, 'abrir…'),
+      el('button', { onclick: () => exportSVG() }, 'exportar SVG'),
+      el('div', { class: 'muted', id: 'ed-count' })),
+    el('div', { class: 'sec help' },
+      el('div', { id: 'ed-status' }),
+      helpText()),
+    fileImg, fileProj));
+
+  renderPanel();
+}
+
+function helpText() {
+  const d = el('div');
+  d.innerHTML =
+    '<b>P</b> pluma: clic recto · arrastrar curva · Shift 45° · clic en el 1er punto cierra · Enter/Esc termina<br>' +
+    '<b>V</b> mover: path o imagen · rueda = escalar imagen<br>' +
+    '<b>A</b> puntos: anclas y manijas · Alt = manija suelta<br>' +
+    '<b>⌫</b> borrar · <b>⌘Z</b> deshacer · <b>⇧⌘Z</b> rehacer · <b>S</b> SVG<br>' +
+    'Arrastrá una imagen al lienzo para cargarla en la capa activa.';
+  return d;
+}
+
+function renderPanel() {
+  if (!document.getElementById('ed')) return;
+  renderTools(); renderLayers(); renderProps(); updateCounts();
+}
+
+function renderTools() {
+  const box = document.getElementById('ed-tools');
+  if (!box) return;
+  box.replaceChildren(...[['pluma', 'P'], ['mover', 'V'], ['puntos', 'A']].map(([t, kk]) =>
+    el('button', { class: tool === t ? 'on' : '', onclick: () => setTool(t) }, `${t} ${kk}`)));
+}
+
+function renderLayers() {
+  const box = document.getElementById('ed-layers');
+  if (!box) return;
+  const rows = [];
+  for (let i = layers.length - 1; i >= 0; i--) {
+    const L = layers[i];
+    const tag = [L.img ? 'img' : '', L.paths.length ? `${L.paths.length}p` : ''].filter(Boolean).join(' ');
+    rows.push(el('div', { class: 'lay' + (i === active ? ' act' : ''), onclick: () => setActive(i) },
+      el('span', { class: 'ic' + (L.visible ? ' on' : ''), title: 'mostrar / ocultar',
+        onclick: e => { e.stopPropagation(); L.visible = !L.visible; afterProp(true); } }, '👁'),
+      el('span', { class: 'ic' + (L.locked ? ' on' : ''), title: 'bloquear',
+        onclick: e => { e.stopPropagation(); lockLayer(L, !L.locked); } }, '🔒'),
+      el('span', { class: 'sw', style: `background:${L.color}` }),
+      el('span', { class: 'nm' }, L.name),
+      el('span', { class: 'tag' }, tag)));
+  }
+  box.replaceChildren(...rows);
+}
+
+function lockLayer(L, on) {
+  L.locked = on;
+  if (on && drawing && layerOf(drawing) === L) finishPath();
+  if (on && selected && layerOf(selected) === L) { selected = null; selPt = null; }
+  afterProp(true);
+}
+
+// tras cambiar una propiedad de capa
+function afterProp(relist) {
+  if (relist) { renderLayers(); renderProps(); }
+  syncS(); saveLocal(); redraw();
+}
+
+function row(label, ...kids) { return el('div', { class: 'row' }, el('label', {}, label), ...kids); }
+
+function renderProps() {
+  const box = document.getElementById('ed-props');
+  if (!box) return;
+  const L = layers[active];
+  if (!L) { box.replaceChildren(); return; }
+  document.getElementById('ed-props-title').textContent = `capa activa · ${L.name}`;
+
+  const opVal = el('span', { class: 'val' }, L.opacity);
+  const kids = [
+    row('nombre', el('input', { type: 'text', value: L.name,
+      oninput: e => { L.name = e.target.value; renderLayers();
+        document.getElementById('ed-props-title').textContent = `capa activa · ${L.name}`; saveLocal(); } })),
+    row('opacidad', el('input', { type: 'range', min: 0, max: 100, step: 1, value: L.opacity,
+      oninput: e => { L.opacity = +e.target.value; opVal.textContent = L.opacity; saveLocal(); redraw(); } }), opVal),
+    row('visible', el('input', { type: 'checkbox', checked: L.visible,
+      onchange: e => { L.visible = e.target.checked; afterProp(true); } }),
+      el('label', { style: 'width:auto' }, 'bloqueada'),
+      el('input', { type: 'checkbox', checked: L.locked, onchange: e => lockLayer(L, e.target.checked) })),
+    row('color', el('input', { type: 'color', value: L.color,
+      oninput: e => { L.color = e.target.value; renderLayers(); afterProp(false); } }),
+      el('label', { style: 'width:auto' }, 'pluma'),
+      el('input', { type: 'number', min: 0.05, max: 5, step: 0.05, value: L.pen, style: 'width:50px;flex:none',
+        onchange: e => { L.pen = Math.max(0.05, +e.target.value || 0.3); afterProp(false); } }),
+      el('span', { class: 'muted' }, 'mm')),
+  ];
+
+  // imagen
+  kids.push(el('div', { style: 'margin-top:8px' },
+    el('button', { onclick: () => document.getElementById('ed-file-img').click() },
+      L.img ? 'cambiar imagen…' : 'cargar imagen…')));
+  if (L.img) {
+    const num = (label, get, set, step = 1) => row(label, el('input', { type: 'number', step, value: +get().toFixed(2),
+      onchange: e => { if (!editable(L)) { renderProps(); return; }
+        pushUndo(); set(+e.target.value); renderProps(); saveLocal(); redraw(); } }));
+    kids.push(
+      num('ancho mm', () => L.iw, v => { if (v > 0) L.iw = v; }),
+      row('alto mm', el('span', { class: 'muted' }, imgH(L).toFixed(1))),
+      num('x mm', () => L.ix, v => { L.ix = v; }),
+      num('y mm', () => L.iy, v => { L.iy = v; }),
+      el('div', {},
+        el('button', { onclick: () => { if (!editable(L)) return; pushUndo(); fitImage(L); renderProps(); saveLocal(); redraw(); } }, 'encajar en lienzo'),
+        el('button', { onclick: () => { if (!editable(L)) return; canvasFromImage(L); } }, 'lienzo = proporción imagen'),
+        el('button', { onclick: () => { if (!editable(L)) return; pushUndo(); L.img = null; L.imgSrc = null; renderPanel(); saveLocal(); redraw(); } }, 'quitar imagen')),
+      el('div', { class: 'muted' }, `${L.img.width}×${L.img.height} px · ${(L.img.width / L.iw * 25.4).toFixed(0)} dpi`));
+  }
+  kids.push(el('div', { style: 'margin-top:6px' },
+    el('button', { onclick: () => { if (!editable(L) || !L.paths.length) return; pushUndo();
+      L.paths = []; drawing = null; selected = null; selPt = null; afterProp(true); } }, 'borrar trazos de la capa')));
+
+  box.replaceChildren(...kids);
+}
+
+function updateCounts() {
+  const c = document.getElementById('ed-count');
+  if (!c) return;
+  const nP = layers.reduce((s, L) => s + L.paths.length, 0);
+  const nQ = layers.reduce((s, L) => s + L.paths.reduce((t, p) => t + p.pts.length, 0), 0);
+  c.textContent = `${nP} paths · ${nQ} puntos · lienzo ${W}×${H} mm`;
+}
+
+let statusTimer;
+function status(msg) {
+  const s = document.getElementById('ed-status');
+  if (!s) return;
+  s.textContent = msg;
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => { s.textContent = ''; }, 3000);
+}
+
+
+// ==========================================================
+//  GUARDAR / ABRIR
+// ==========================================================
+function serialize(withImages = true) {
+  return JSON.stringify({
+    app: 'quatrichromias-editor-capas', v: 1,
+    format: config.format, ancho: params.ancho, alto: params.alto, active,
+    layers: layers.map(L => ({ ...L, img: undefined, imgSrc: withImages ? L.imgSrc : null })),
+  });
+}
+
+function applyProject(data) {
+  if (!data || !Array.isArray(data.layers)) throw new Error('archivo no válido');
+  if (data.format && FORMATS[data.format]) config.format = data.format;
+  if (data.ancho) params.ancho = data.ancho;
+  if (data.alto) params.alto = data.alto;
+  layers = data.layers.map(o => ({ ...newLayer(), ...o, img: null }));
+  uid = Math.max(0, ...layers.map(L => L.id)) + 1;
+  active = Math.max(0, Math.min(data.active || 0, layers.length - 1));
+  drawing = null; selected = null; selPt = null;
+  for (const L of layers) {
+    if (L.imgSrc) loadImage(L.imgSrc, img => { L.img = img; renderPanel(); redraw(); });
+  }
+}
+
+function restoreLocal() {
+  try {
+    const txt = localStorage.getItem(STORE_KEY);
+    if (txt) applyProject(JSON.parse(txt));
+  } catch (e) { console.warn('autoguardado ignorado:', e); }
+}
+
+let saveTimer;
+function saveLocal() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try { localStorage.setItem(STORE_KEY, serialize(true)); }
+    catch (e) {
+      // imágenes demasiado grandes para el navegador: se guardan solo los paths
+      try { localStorage.setItem(STORE_KEY, serialize(false)); } catch (e2) { /* sin espacio */ }
+    }
+  }, 300);
+}
+
+async function saveProject() {
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  const name = `editor-capas_${stamp}.json`;
+  const text = serialize(true);
+  if (SAVE.supported) {
+    try { const folder = await SAVE.write(name, text); status(`guardado en ${folder}/`); return; }
+    catch (err) { if (err.name === 'AbortError') return; }
+  }
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  el('a', { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function openProject(file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      pushUndo();
+      applyProject(JSON.parse(reader.result));
+      refreshGUI();
+      update();
+      renderPanel(); syncS(); saveLocal();
+      status(`abierto: ${file.name}`);
+    } catch (e) { status('no se pudo abrir: ' + e.message); }
+  };
+  reader.readAsText(file);
+}
+
+
+// ==========================================================
+//  GEOMETRÍA
+// ==========================================================
+function cubic(a, b, c, d, t) {
+  const u = 1 - t;
+  return u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * d;
+}
+
+function samplePath(p) {
+  const P = p.pts, n = P.length, out = [];
+  if (!n) return out;
+  out.push({ x: P[0].x, y: P[0].y });
+  const segs = p.closed ? n : n - 1;
+  for (let i = 0; i < segs; i++) {
+    const a = P[i], b = P[(i + 1) % n];
+    if (!a.ox && !a.oy && !b.ix && !b.iy) { out.push({ x: b.x, y: b.y }); continue; }
+    for (let s = 1; s <= 16; s++) {
+      const t = s / 16;
+      out.push({
+        x: cubic(a.x, a.x + a.ox, b.x + b.ix, b.x, t),
+        y: cubic(a.y, a.y + a.oy, b.y + b.iy, b.y, t),
+      });
+    }
+  }
+  return out;
+}
+
+function distSeg(m, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y, L2 = dx * dx + dy * dy;
+  let t = L2 ? ((m.x - a.x) * dx + (m.y - a.y) * dy) / L2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(m.x - (a.x + t * dx), m.y - (a.y + t * dy));
+}
+
+
+// ==========================================================
+//  GUI dat.gui: capturar la instancia para refrescarla
+// ==========================================================
+function captureGUI() {
+  const Orig = dat.GUI;
+  dat.GUI = function (...a) { const g = new Orig(...a); if (!gui) gui = g; return g; };
+  dat.GUI.prototype = Orig.prototype;
+}
+
+function refreshGUI() {
+  if (!gui) return;
+  const walk = g => {
+    g.__controllers.forEach(c => c.updateDisplay());
+    Object.values(g.__folders).forEach(walk);
+  };
+  walk(gui);
+}
+
+</script>
+</body>
+</html>
